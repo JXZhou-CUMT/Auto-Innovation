@@ -1,22 +1,233 @@
 ---
 name: result-analysis
-description: 读取实验结果，记录到结构化CSV表格，与baseline对比分析。支持复杂表头（数据集-missing_rate-指标）和参数简记。
+description: 读取实验结果，记录到结构化CSV表格，与baseline对比分析。支持复杂表头（数据集-missing_rate-指标）和参数简记。先询问用户日志位置、格式和指标需求，再执行数据提取和记录。
+allowed-tools: Read Write Bash AskUserQuestion
 ---
 
 # 实验结果分析
 
 读取和分析实验结果，建立结构化的实验记录表格。
 
+<CRITICAL>
+先询问再做原则：
+- 必须先询问用户日志文件位置和格式
+- 必须先了解日志结构
+- 必须先确认需要记录的指标
+- 不允许假设日志格式和指标
+</CRITICAL>
+
 ## 分析目标
 
-1. **结构化记录**：将实验结果记录到CSV表格
+1. **结构化记录**：将实验结果记录到CSV表格（论文指标+其他指标）
 2. **对比分析**：与baseline比较关键指标
 3. **参数追踪**：记录实验参数配置
 4. **趋势分析**：识别性能变化趋势
 
 ## 执行步骤
 
-### 1. 定位实验日志
+### 步骤0：询问用户需求（强制执行）
+
+<CRITICAL>
+在开始分析前，必须先询问用户以下信息。
+</CRITICAL>
+
+**询问清单**：
+
+1. **日志文件位置**
+   ```
+   问：请提供实验日志文件的路径
+   例如：logs/exp_20260509_143022.log
+   或者：请告诉我日志文件通常存放在哪个目录？
+   ```
+
+2. **日志文件格式**
+   ```
+   问：请提供一个示例日志文件，让我了解日志结构
+   或者：日志文件是什么格式？（txt/log/json）
+   ```
+
+3. **实验场景**
+   ```
+   问：你的实验场景是什么？
+   例如：测试不同missing rate下的模型表现
+   ```
+
+4. **需要记录的论文指标**
+   ```
+   问：需要记录哪些论文指标？
+   例如：ACC, F1, Precision, Recall
+   
+   问：这些指标是按什么维度记录的？
+   例如：按数据集（IEMOCAP, CMU-MOSI）和missing rate（0.1-0.7）
+   ```
+
+5. **需要记录的其他指标**
+   ```
+   问：除了论文指标，还需要记录哪些辅助调参的指标？
+   例如：训练loss, 验证loss, 学习率变化, 梯度范数等
+   ```
+
+6. **数据集信息**
+   ```
+   问：实验使用了哪些数据集？
+   例如：IEMOCAP, CMU-MOSI, CMU-MOSEI
+   ```
+
+7. **Missing Rate范围**
+   ```
+   问：测试了哪些missing rate？
+   例如：0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7
+   ```
+
+### 步骤1：理解日志结构
+
+用户提供示例日志文件后，读取并分析：
+
+```python
+# 读取示例日志
+with open('logs/example.log', 'r') as f:
+    sample_lines = f.readlines()[:50]  # 读取前50行
+
+# 分析日志结构
+print("日志结构分析：")
+for i, line in enumerate(sample_lines):
+    print(f"{i+1}: {line.strip()}")
+```
+
+**向用户确认**：
+```
+问：我看到日志中有以下格式的内容：
+[示例行1]
+[示例行2]
+[示例行3]
+
+请确认：
+1. 实验指标通常在哪种格式的行中？
+2. 数据集信息在哪里？
+3. Missing rate信息在哪里？
+```
+
+### 步骤2：创建Python工具
+
+创建两个独立的Python工具文件：
+
+#### 工具1：提取日志内容 (`extract_log.py`)
+
+```python
+"""
+extract_log.py - 从日志文件中提取实验结果
+"""
+import re
+from pathlib import Path
+from typing import Dict, List, Any
+
+def extract_results_from_log(
+    log_file: str,
+    dataset_pattern: str = r'Dataset:\s*(\w+)',
+    mr_pattern: str = r'MR=([\d.]+)',
+    metric_patterns: Dict[str, str] = None
+) -> Dict[str, Any]:
+    """
+    从日志文件中提取实验结果
+    
+    Args:
+        log_file: 日志文件路径
+        dataset_pattern: 数据集匹配正则表达式
+        mr_pattern: Missing Rate匹配正则表达式
+        metric_patterns: 指标匹配正则表达式字典
+            例如: {'ACC': r'ACC=([\d.]+)', 'F1': r'F1=([\d.]+)'}
+    
+    Returns:
+        results: {
+            'exp_name': str,
+            'dataset': str,
+            'paper_metrics': {  # 论文指标
+                (dataset, mr): {'ACC': 0.85, 'F1': 0.83, ...}
+            },
+            'other_metrics': {  # 其他指标
+                'train_loss': [...],
+                'val_loss': [...],
+                ...
+            },
+            'params': {...}  # 参数配置
+        }
+    """
+    if metric_patterns is None:
+        metric_patterns = {
+            'ACC': r'ACC=([\d.]+)',
+            'F1': r'F1=([\d.]+)'
+        }
+    
+    results = {
+        'exp_name': Path(log_file).stem,
+        'dataset': None,
+        'paper_metrics': {},
+        'other_metrics': {
+            'train_loss': [],
+            'val_loss': [],
+            'learning_rate': []
+        },
+        'params': {}
+    }
+    
+    current_dataset = None
+    current_mr = None
+    
+    with open(log_file, 'r', encoding='utf-8') as f:
+        for line in f:
+            # 提取数据集
+            dataset_match = re.search(dataset_pattern, line)
+            if dataset_match:
+                current_dataset = dataset_match.group(1)
+                if results['dataset'] is None:
+                    results['dataset'] = current_dataset
+            
+            # 提取Missing Rate
+            mr_match = re.search(mr_pattern, line)
+            if mr_match:
+                current_mr = float(mr_match.group(1))
+            
+            # 提取论文指标
+            if current_dataset and current_mr is not None:
+                key = (current_dataset, current_mr)
+                if key not in results['paper_metrics']:
+                    results['paper_metrics'][key] = {}
+                
+                for metric_name, pattern in metric_patterns.items():
+                    match = re.search(pattern, line)
+                    if match:
+                        results['paper_metrics'][key][metric_name] = float(match.group(1))
+            
+            # 提取其他指标（辅助调参用）
+            train_loss_match = re.search(r'train_loss=([\d.]+)', line)
+            if train_loss_match:
+                results['other_metrics']['train_loss'].append(float(train_loss_match.group(1)))
+            
+            val_loss_match = re.search(r'val_loss=([\d.]+)', line)
+            if val_loss_match:
+                results['other_metrics']['val_loss'].append(float(val_loss_match.group(1)))
+            
+            lr_match = re.search(r'lr=([\d.e-]+)', line)
+            if lr_match:
+                results['other_metrics']['learning_rate'].append(float(lr_match.group(1)))
+    
+    return results
+
+# 使用示例
+if __name__ == '__main__':
+    results = extract_results_from_log(
+        'logs/exp_001.log',
+        metric_patterns={
+            'ACC': r'ACC=([\d.]+)',
+            'F1': r'F1=([\d.]+)',
+            'Precision': r'Precision=([\d.]+)',
+            'Recall': r'Recall=([\d.]+)'
+        }
+    )
+    print(f"提取完成：{len(results['paper_metrics'])} 条论文指标记录")
+```
+
+
 
 ```bash
 # 查找最新的实验日志
